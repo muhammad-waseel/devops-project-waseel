@@ -1,0 +1,262 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: backend
+
+jobs:
+  gitleaks:
+    name: Gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan all Git history
+        working-directory: .
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$GITHUB_WORKSPACE:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks:v8.30.0 git --redact --log-opts="--all" /repo
+
+  eslint:
+    name: ESLint
+    needs: gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run lint
+
+  prettier:
+    name: Prettier
+    needs: eslint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run format:check
+
+  hadolint:
+    name: Hadolint
+    needs: prettier
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Lint both Dockerfiles
+        working-directory: .
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" hadolint/hadolint:v2.12.0 \
+            hadolint /repo/frontend/Dockerfile /repo/backend/Dockerfile
+
+  shellcheck:
+    name: ShellCheck
+    needs: hadolint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check deployment scripts when present
+        working-directory: .
+        run: |
+          for script in scripts/deploy.sh scripts/smoke-test.sh; do
+            if [[ -f "$script" ]]; then
+              shellcheck "$script"
+            else
+              echo "$script is absent; ShellCheck has no file to inspect at this path."
+            fi
+          done
+
+  jest:
+    name: Jest and coverage
+    needs: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run test:coverage -- --runInBand
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jest-coverage
+          path: backend/coverage/lcov.info
+          if-no-files-found: error
+
+  sonar:
+    name: SonarCloud quality gate
+    needs: jest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: jest-coverage
+          path: backend/coverage
+      - name: Make Jest coverage paths relative to the repository root
+        run: sed -i 's|^SF:src/|SF:backend/src/|' coverage/lcov.info
+      - name: Analyze code and wait for the quality gate
+        uses: SonarSource/sonarqube-scan-action@v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  snyk:
+    name: Snyk dependency scan
+    needs: sonar
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install locked dependencies for scanning
+        run: npm ci --ignore-scripts
+      - name: Install Snyk CLI
+        working-directory: ${{ runner.temp }}
+        run: npm install --global snyk@1.1309.0
+      - name: Scan locked dependencies including development dependencies
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: snyk test --file=package.json --dev --severity-threshold=high --ignore-policy
+
+  build:
+    name: Build ${{ matrix.service }} image
+    needs: snyk
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [frontend, backend]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and save the tagged image
+        working-directory: .
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          image="url-shortener-$SERVICE:$GITHUB_SHA"
+          docker build --tag "$image" "./$SERVICE"
+          docker save --output "$RUNNER_TEMP/$SERVICE.tar" "$image"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.service }}-image-${{ github.sha }}
+          path: ${{ runner.temp }}/${{ matrix.service }}.tar
+          if-no-files-found: error
+
+  trivy:
+    name: Trivy ${{ matrix.service }} image
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [frontend, backend]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.service }}-image-${{ github.sha }}
+          path: ${{ runner.temp }}/images
+      - name: Scan the saved image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          input: ${{ runner.temp }}/images/${{ matrix.service }}.tar
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '1'
+
+  publish:
+    name: Publish images to ECR
+    needs: trivy
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-image-${{ github.sha }}'
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Push the scanned images with commit SHA and version tags
+        working-directory: .
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          VERSION: 1.0.${{ github.run_number }}
+        run: |
+          for service in frontend backend; do
+            docker load --input "$RUNNER_TEMP/images/$service.tar"
+            repository="url-shortener-$service"
+            for tag in "$GITHUB_SHA" "$VERSION"; do
+              # ECR tags are immutable, so an existing tag is kept, never overwritten.
+              if aws ecr describe-images --repository-name "$repository" \
+                --image-ids imageTag="$tag" > /dev/null 2>&1; then
+                echo "$repository:$tag already exists in ECR"
+              else
+                docker tag "url-shortener-$service:$GITHUB_SHA" "$REGISTRY/$repository:$tag"
+                docker push "$REGISTRY/$repository:$tag"
+              fi
+            done
+          done
+
+  deploy:
+    name: Deploy to production
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: production-deployment
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Rolling deployment with smoke test and automatic rollback
+        working-directory: .
+        env:
+          ASG_NAME: ${{ vars.ASG_NAME }}
+          APP_URL: ${{ vars.APP_URL }}
+        run: scripts/deploy.sh "$GITHUB_SHA"
